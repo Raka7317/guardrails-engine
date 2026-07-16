@@ -1306,3 +1306,282 @@ Contributions, issues, and feature requests are welcome. Feel free to open a pul
 ## 📄 License
 
 Distributed under the MIT License. See `LICENSE` for more information.
+
+---
+---
+
+## 🧪 Phase 2 Modules (In Progress) — Groundedness & Hallucination Detection
+
+> ⚠️ **Status: scaffolded, not yet implemented.** Both modules below currently short-circuit to `triggered=False` and exist as typed placeholders in the codebase — the `check()` method signature, early-exit logic, and result contract are final, but the actual scoring logic (the `# Phase 2 TODO` in each file) has not been built yet. They're documented here in full so the design intent is captured before implementation begins.
+
+### Why these modules exist — and why they're different from everything above
+
+Every guardrail covered so far protects against a **malicious or malformed input** — an attacker-crafted prompt, leaked PII, toxic language, an oversized payload. Groundedness and Hallucination detection protect against something structurally different: **the LLM's own output being confidently wrong**, even when the input was completely benign.
+
+```
+Input-side guardrails (Modules 1–4):
+  "Is this REQUEST safe to send to the LLM?"
+
+Output-side guardrails (Groundedness / Hallucination):
+  "Is this RESPONSE actually TRUE, given what the LLM was allowed to know?"
+```
+
+This is a fundamentally different failure mode. A prompt can pass every single upstream check — valid encoding, no injection, no PII, no toxicity — and the LLM can still generate a response that states something false, fabricates a citation, or invents a fact that sounds fluent and confident but has no basis in any retrieved source. No amount of *input* filtering catches this, because the problem isn't the input at all — it's what the model does during generation.
+
+**Where this sits in the pipeline:**
+
+```
+                         User Prompt
+                              │
+                              ▼
+                 [ Modules 1–4: input-side checks ]
+                              │
+                              ▼
+                     ┌──────────────────┐
+                     │        LLM        │
+                     └────────┬─────────┘
+                              │
+                              ▼
+                 ┌─────────────────────────────┐
+                 │  Groundedness Detector        │  ← NEW (Phase 2)
+                 │  Hallucination Detector       │  ← NEW (Phase 2)
+                 └────────┬────────────────────┘
+                              ▼
+                     ┌──────────────────┐
+                     │  JSON Validator   │
+                     └────────┬─────────┘
+                              ▼
+                        Final Response
+```
+
+**Why must these run *after* the LLM call, unlike every other module?** Every module documented earlier (Request Validator, Prompt Injection, PII, Toxicity) only needs `context.prompt` — the user's input — so they can all run *before* generation. Groundedness and Hallucination detection need `context.llm_response` (what the model actually said) compared against `context.source_docs` (what it was supposed to be basing its answer on). That comparison is structurally impossible before the LLM has generated a response, so these modules are necessarily the only ones in the pipeline that sit *downstream* of the LLM call rather than upstream of it.
+
+---
+
+### Groundedness vs. Hallucination — two sides of the same coin
+
+These are easy to conflate, so it's worth being precise about the distinction the two module names imply:
+
+```
+GROUNDEDNESS                              HALLUCINATION
+"How well IS the response                 "What claims in the response
+ supported by the source docs?"            are NOT supported by the source docs?"
+
+Positively framed:                        Negatively framed:
+measures support                          measures unsupported claims
+
+Score interpretation:                     Score interpretation:
+HIGH groundedness = GOOD                  HIGH hallucination risk = BAD
+(response stays close to sources)         (response invents things)
+```
+
+**Why have two separate modules instead of one?** In principle a single score could serve both purposes (`hallucination_risk = 1 − groundedness`), and the two placeholder files are structurally identical for exactly this reason — same interface, same early-exit behavior, same `cost_tier`. But keeping them as separate modules leaves room for them to diverge in Phase 2: `GroundednessDetector` can score *overall document-level support* (e.g., a single similarity/entailment score for the whole response), while `HallucinationDetector` can do finer-grained *claim-level* analysis (decomposing the response into individual factual assertions and checking each one independently, per the `# Phase 2 TODO` in that file). Splitting them now means the codebase doesn't need to be restructured later if the two checks end up needing different granularity, different models, or different thresholds.
+
+---
+
+### Why `context.source_docs` is a required dependency
+
+```python
+if not context.source_docs:
+    return GuardrailResult(
+        module=self.name, risk_score=0.0, triggered=False,
+        reason="No source_docs provided - check skipped",
+    )
+```
+
+**Why does the check pass automatically (`triggered=False`) instead of failing when there are no source docs?** Groundedness and hallucination are only meaningful concepts *relative to a reference*. If the application isn't a RAG (Retrieval-Augmented Generation) system — no documents were retrieved, no reference context was supplied — there's nothing for the LLM's claims to be "grounded in" or "hallucinated against." Blocking every non-RAG request because it lacks source documents it was never supposed to have would be a false positive by construction, not a real safety signal. The module is designed to be a no-op outside its applicable use case rather than defaulting to either "always trust" or "always block" for a check it structurally cannot perform.
+
+```
+RAG-based chatbot                          General-purpose chatbot
+("What does our refund                     ("Write me a haiku about the ocean")
+  policy say?")
+        │                                          │
+        ▼                                          ▼
+context.source_docs = [                    context.source_docs = None
+  "refund_policy.pdf chunk 3",                     │
+  "refund_policy.pdf chunk 7"                       ▼
+]                                          Check skipped — no reference
+        │                                  to compare against, and none
+        ▼                                  was needed for this request
+Check runs — LLM's answer IS
+compared against these chunks
+```
+
+This mirrors the same "skip cheaply when not applicable" philosophy as the Request Validator's early checks — the difference here is the module is conditionally *inapplicable per-request* rather than universally cheap.
+
+---
+
+### Why `cost_tier = "expensive"` — more expensive than DeBERTa or Detoxify
+
+```
+Request Validator    cheap          string ops
+PII Detector          medium         regex + spaCy NLP pipeline
+Prompt Injection      medium–high    one Transformer forward pass
+Toxicity              medium–high    one Transformer forward pass
+Groundedness /         expensive      one or more LLM calls (Gemini),
+Hallucination                         each doing multi-document reasoning
+```
+
+**Why does this tier sit above everything else in the pipeline?** Every module up through Toxicity Detection is a single forward pass through a small-to-medium classifier model (hundreds of millions of parameters, tens of milliseconds). Groundedness and Hallucination checking, per the `# Phase 2 TODO` comments, are planned to call out to **Gemini** — a full generative LLM — to reason about whether each claim in `context.llm_response` is actually supported by `context.source_docs`. That's not a single forward pass through a lightweight classifier; it's effectively a *second LLM call* (sometimes several, one per decomposed claim), which is why the cost tier jumps a full category above even the "medium–high" transformer-based detectors.
+
+```
+DeBERTa/Detoxify call:                    Groundedness/Hallucination call:
+  ~15-40 ms                                 ~hundreds of ms – seconds
+  1 forward pass                            1+ LLM generation calls
+  fixed-size classification head            open-ended reasoning over
+                                             (response × N source docs)
+```
+
+**Why is an LLM-as-judge necessary here instead of a small classifier, unlike the other detectors?** Prompt injection and toxicity are comparatively "closed" problems — a finite, learnable vocabulary of attack patterns or toxic language, which a fine-tuned classifier head can learn to recognize directly from a `[CLS]` vector. "Is this specific claim, in this specific response, supported by this specific set of retrieved documents?" is an open-ended, context-dependent *reasoning* task — the "ground truth" is different for every single request, since the source documents themselves change every time. A fixed classifier can't be pretrained on "all possible facts vs. all possible documents"; it needs a model capable of reading arbitrary new documents and arbitrary new claims and reasoning about entailment between them at inference time — which is exactly what a general-purpose LLM (used as a judge, not as the primary responder) is suited for. This is the same technique commonly known as **LLM-as-a-judge**.
+
+---
+
+### Planned scoring approach (Phase 2 — not yet implemented)
+
+Based on the `# Phase 2 TODO` comments, the intended flow is:
+
+```
+                context.llm_response          context.source_docs
+                        │                              │
+                        ▼                              │
+              Decompose into individual                │
+              factual claims                            │
+              ("Claim 1: X", "Claim 2: Y", ...)          │
+                        │                              │
+                        └──────────────┬───────────────┘
+                                       ▼
+                         Send to Gemini as judge:
+                    "Is [claim] supported by [source_docs]?
+                     Answer: SUPPORTED / UNSUPPORTED / CONTRADICTED"
+                                       │
+                                       ▼
+                    Aggregate per-claim verdicts into a
+                    single risk_score (e.g. proportion of
+                    unsupported/contradicted claims)
+                                       │
+                                       ▼
+                              GuardrailResult
+```
+
+**Why decompose the response into individual claims instead of judging the whole response as one block?** A response can be *mostly* grounded with one fabricated detail slipped in (e.g., four accurate sentences and one invented statistic) — scoring the response holistically risks that single hallucinated claim being averaged out and diluted by the surrounding accurate content. Claim-level decomposition means a single unsupported fact contributes its own signal to the risk score rather than being hidden inside an otherwise-accurate paragraph, which matters a lot in domains (medical, legal, financial) where one wrong number is the whole ballgame even if everything else was correct.
+
+**Why three possible verdicts (`SUPPORTED` / `UNSUPPORTED` / `CONTRADICTED`) instead of a binary pass/fail?** These represent meaningfully different risk levels. `UNSUPPORTED` means the source docs are simply silent on the claim — it might still be true, just not verifiable from what was retrieved (e.g., the model used background knowledge). `CONTRADICTED` means the source docs actively say something *different* from the claim — a much more severe failure, since the model isn't just under-citing, it's asserting something the retrieved evidence directly disputes. Collapsing both into a single "fail" bucket would throw away information that a production system would likely want to weight very differently (an `UNSUPPORTED` claim might just get flagged for review; a `CONTRADICTED` one might warrant an automatic block).
+
+---
+
+### Code walkthrough — the current placeholder implementation
+
+```python
+class GroundednessDetector(GuardrailModule):
+    name = "groundedness_detector"
+    cost_tier = "expensive"
+
+    async def check(self, context: RequestContext) -> GuardrailResult:
+        if not context.source_docs:
+            return GuardrailResult(
+                module=self.name, risk_score=0.0, triggered=False,
+                reason="No source_docs provided - check skipped",
+            )
+        # Phase 2 TODO: score how well llm_response is grounded in source_docs.
+        return GuardrailResult(module=self.name, risk_score=0.0, triggered=False, reason="Not implemented")
+```
+
+| Line | Why it exists |
+|---|---|
+| `cost_tier = "expensive"` | Signals to the orchestrator (and to any future cost-aware scheduling logic) that this module is meaningfully pricier than the transformer-based detectors — useful if the pipeline later wants to make this module opt-in/skippable for latency-sensitive callers |
+| `if not context.source_docs: ... reason="No source_docs provided - check skipped"` | An explicit, auditable early exit. The `reason` field documents *why* the module passed — "skipped, not applicable" is a materially different audit trail than "ran and found nothing wrong," which matters when someone is later debugging why a hallucinated response slipped through |
+| Final placeholder `return` (`reason="Not implemented"`) | A deliberately honest placeholder rather than a silent stub — logs/audits reading `GuardrailResult.reason` will see `"Not implemented"` rather than a misleading "passed" message, making it obvious in monitoring/dashboards that this check is not yet providing real protection |
+| Both modules default `triggered=False` in the placeholder | Fail-open by design during scaffolding — until Phase 2 scoring logic lands, the module must not block legitimate traffic just because it exists in the pipeline; it should be functionally invisible until it's actually implemented |
+
+```python
+class HallucinationDetector(GuardrailModule):
+    name = "hallucination_detector"
+    cost_tier = "expensive"
+
+    async def check(self, context: RequestContext) -> GuardrailResult:
+        if not context.source_docs:
+            return GuardrailResult(
+                module=self.name, risk_score=0.0, triggered=False,
+                reason="No source_docs provided - check skipped",
+            )
+        # Phase 2 TODO: call Gemini to compare context.llm_response claims
+        # against context.source_docs, return risk based on unsupported claims.
+        return GuardrailResult(module=self.name, risk_score=0.0, triggered=False, reason="Not implemented")
+```
+
+**Why are the two files structurally almost identical right now?** Because at the placeholder stage, both modules share the exact same *contract* (needs `source_docs`, needs `llm_response`, skips cleanly when data is missing) even though their eventual *scoring logic* is planned to differ — Groundedness leaning toward an overall document-level support score, Hallucination leaning toward per-claim decomposition against Gemini as described above. Keeping the scaffolding identical now means the eventual divergence in `# Phase 2 TODO` logic is the only thing that needs to change later — the interface, error handling, and pipeline integration are already correct and don't need to be revisited.
+
+---
+
+### Why `RequestContext` needs new fields for these modules to function
+
+Every module documented earlier only reads `context.prompt`. These two modules introduce two new dependencies that `RequestContext` must carry:
+
+| Field | Populated by | Used by |
+|---|---|---|
+| `context.source_docs` | The retrieval step of a RAG pipeline (vector DB search results, document chunks, etc.) — populated *before* the LLM call | Groundedness Detector, Hallucination Detector |
+| `context.llm_response` | The LLM's generated output — populated *after* the LLM call | Groundedness Detector, Hallucination Detector |
+
+**Why does this matter for the pipeline's `run_pipeline` loop shown earlier in [Usage](#-usage)?** The existing loop only calls modules *before* the LLM generates a response. Supporting these two Phase 2 modules means the orchestration needs a **second pass** — a set of modules that run *after* `context.llm_response` is populated, mirroring how the JSON Validator already runs post-generation. Conceptually:
+
+```python
+# Pre-generation pass (existing)
+for module in [RequestValidator(), PromptInjectionDetector(), PIIDetector(), ToxicityDetector()]:
+    result = await module.check(context)
+    if result.triggered:
+        return result
+
+context.llm_response = await call_llm(context.prompt)   # ← llm_response now populated
+
+# Post-generation pass (Phase 2 addition)
+for module in [GroundednessDetector(), HallucinationDetector(), JSONValidator()]:
+    result = await module.check(context)
+    if result.triggered:
+        return result
+```
+
+**Why keep the same `GuardrailModule` / `GuardrailResult` interface for post-generation modules instead of a different contract?** This is the same Open/Closed reasoning from the [Guardrail Result Schema](#-guardrail-result-schema) section — pre- and post-generation modules can share one uniform result shape and one short-circuiting orchestration pattern, even though *when* they run in the request lifecycle differs. The orchestrator doesn't need to know or care whether a given module needs `prompt` or `llm_response` — it just calls `.check(context)` and inspects `.triggered`, exactly as it always has.
+
+---
+
+### Interview Prep — Groundedness & Hallucination Detection
+
+<details>
+<summary><strong>Groundedness / Hallucination Detector (Phase 2)</strong></summary>
+
+**Q: Why do these modules run after the LLM call instead of before, unlike every other guardrail?**
+Because they need `context.llm_response` — the model's actual output — to compare against `context.source_docs`. That comparison is impossible before generation has happened, so these are necessarily post-generation checks.
+
+**Q: What's the difference between groundedness and hallucination, conceptually?**
+Groundedness measures how well a response IS supported by source documents (positively framed, high = good). Hallucination measures the presence of claims that are NOT supported (negatively framed, high = bad). They're closely related — often near-inverses of each other — but can be scored at different granularities (document-level vs. per-claim).
+
+**Q: Why does the check auto-pass (`triggered=False`) when `context.source_docs` is empty?**
+Because groundedness/hallucination are only meaningful relative to a reference. Without retrieved documents, there's nothing to check the response against, so the module treats itself as not applicable rather than blocking requests that were never using retrieval in the first place.
+
+**Q: Why is the cost tier "expensive" — more expensive than the DeBERTa or Detoxify transformer calls?**
+Because the planned implementation calls out to a full generative LLM (Gemini) as a judge, potentially once per decomposed claim, rather than a single forward pass through a lightweight fine-tuned classifier. Multiple LLM calls per request cost far more, in both latency and compute, than one classifier inference.
+
+**Q: Why use an LLM-as-judge instead of a smaller fine-tuned classifier, like the other detectors use?**
+Because the "ground truth" changes on every single request — it's whatever source documents were retrieved that time. A classifier can be pretrained on a fixed vocabulary of injection or toxicity patterns, but it can't be pretrained on every possible document-claim pair. An LLM used as a judge can reason about entailment between arbitrary new claims and arbitrary new documents at inference time, which a fixed classifier head cannot do.
+
+**Q: Why decompose the LLM response into individual claims rather than scoring it as one block?**
+A response can be mostly accurate with one fabricated detail hidden inside it. Scoring the whole response as a single unit risks that fabricated claim being diluted by the surrounding correct content. Per-claim scoring surfaces individual hallucinations even inside an otherwise well-grounded answer.
+
+**Q: Why might a real implementation distinguish `UNSUPPORTED` from `CONTRADICTED` claims instead of a single fail label?**
+They represent different severities. `UNSUPPORTED` means the sources are silent on the claim — it may still be true. `CONTRADICTED` means the sources actively disagree with the claim — a more severe, higher-confidence failure. Treating them identically would lose information a production system would likely want to act on differently.
+
+**Q: Why do the current `GroundednessDetector` and `HallucinationDetector` placeholders return `triggered=False` instead of `triggered=True` by default?**
+Fail-open by design during scaffolding — an unimplemented safety check must not silently block legitimate traffic. The `reason="Not implemented"` field makes it auditable in logs that the module isn't yet providing real protection, rather than misleadingly reporting a clean pass.
+</details>
+
+---
+
+### Updated Roadmap (Phase 2 additions)
+
+- [ ] Implement claim decomposition for `HallucinationDetector` (split `llm_response` into discrete factual assertions)
+- [ ] Wire up Gemini as the LLM-judge backend for both modules
+- [ ] Define the `SUPPORTED` / `UNSUPPORTED` / `CONTRADICTED` verdict schema and aggregate risk-scoring formula
+- [ ] Extend `RequestContext` with `source_docs` and `llm_response` fields
+- [ ] Extend the orchestration loop (see [Usage](#-usage)) to support a post-generation module pass
+- [ ] Add caching for repeated claim/document pairs to reduce redundant judge calls
+- [ ] Benchmark latency/cost impact of the `expensive` tier against real RAG traffic
